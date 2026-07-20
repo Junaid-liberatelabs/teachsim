@@ -1,0 +1,162 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>LiveKit STT → text LLM — latency test</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 18px;
+         background: #0f1117; color: #e6e6e6; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { font-size: 12px; opacity: .6; margin-bottom: 14px; }
+  button { font-size: 15px; padding: 9px 18px; border-radius: 8px; border: 0; cursor: pointer;
+           font-weight: 600; }
+  #rec { background: #2ec27e; color: #06210f; }
+  #rec.on { background: #e5484d; color: #fff; }
+  .row { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+  #status { font-size: 12px; opacity: .75; }
+  .card { background: #171a23; border: 1px solid #262a36; border-radius: 10px;
+          padding: 12px 14px; margin-bottom: 12px; }
+  .label { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; opacity: .5;
+           margin-bottom: 6px; }
+  #partial { min-height: 24px; font-size: 18px; color: #8ab4ff; font-style: italic; }
+  #student { min-height: 24px; font-size: 17px; color: #2ec27e; }
+  #turns .seg { font-size: 15px; padding: 6px 0; border-bottom: 1px solid #23262f; }
+  #turns .seg .who { font-size: 10px; letter-spacing: .06em; text-transform: uppercase;
+                     opacity: .5; margin-right: 8px; }
+  .metrics { display: flex; gap: 22px; }
+  .metric b { font-size: 22px; display: block; }
+  .metric span { font-size: 11px; opacity: .55; }
+  #log { font-family: ui-monospace, monospace; font-size: 11px; opacity: .5; max-height: 120px;
+         overflow-y: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h1>LiveKit (WebRTC) STT → text LLM — latency test</h1>
+  <div class="sub">Mic → WebRTC → LiveKit room → STT-only agent → text LLM → text stream back. No audio reply.</div>
+
+  <div class="row">
+    <button id="rec">● Start</button>
+    <span id="status">idle</span>
+  </div>
+
+  <div class="card metrics">
+    <div class="metric"><b id="m_first">—</b><span>time to first caption (ms)</span></div>
+    <div class="metric"><b id="m_reply">—</b><span>final speech → student reply (ms)</span></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Live caption (your speech)</div>
+    <div id="partial"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Student reply (streaming)</div>
+    <div id="student"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Conversation</div>
+    <div id="turns"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Log</div>
+    <div id="log"></div>
+  </div>
+
+<!-- LiveKit browser SDK: handles WebRTC signalling, ICE, mic publish, text streams. -->
+<script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const log = (m) => { $("log").textContent += m + "\n"; $("log").scrollTop = 1e9; };
+
+let room = null, recording = false;
+let recStartAt = 0, firstCaptionSeen = false, lastFinalAt = 0;
+
+$("rec").onclick = () => (recording ? stop() : start());
+
+async function start() {
+  $("partial").textContent = "";
+  $("student").textContent = "";
+  $("m_first").textContent = "—";
+  $("m_reply").textContent = "—";
+  firstCaptionSeen = false;
+
+  // 1. Ask our token server for a scoped, short-lived JWT + the LiveKit URL.
+  //    The API secret stays on the server; only this JWT reaches the browser.
+  let cfg;
+  try {
+    cfg = await (await fetch("/token")).json();
+    if (cfg.error) throw new Error(cfg.error);
+  } catch (e) { log("token error: " + e.message); $("status").textContent = "token error"; return; }
+  log("room " + cfg.room);
+
+  // 2. Connect to the LiveKit room over WebRTC.
+  room = new LivekitClient.Room({ adaptiveStream: true, dynacast: true });
+
+  // 2a. Live captions of our OWN speech: the agent's STT publishes interim +
+  //     final transcripts on the reserved "lk.transcription" topic.
+  room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
+    const text = await reader.readAll();
+    const isFinal = reader.info.attributes?.["lk.transcription.final"] === "true";
+    $("partial").textContent = text;
+    if (!firstCaptionSeen && text.trim()) {
+      firstCaptionSeen = true;
+      $("m_first").textContent = Math.round(performance.now() - recStartAt);
+    }
+    if (isFinal) {
+      lastFinalAt = performance.now();
+      addTurn("teacher", text);
+      $("partial").textContent = "";
+      firstCaptionSeen = false;
+    }
+  });
+
+  // 2b. The LLM's student reply comes back on our custom topic.
+  room.registerTextStreamHandler("student-response", async (reader, info) => {
+    let acc = "";
+    for await (const chunk of reader) {        // stream chunks as they arrive
+      acc += chunk;
+      $("student").textContent = acc;
+    }
+    if (lastFinalAt) $("m_reply").textContent = Math.round(performance.now() - lastFinalAt);
+    addTurn("student", acc);
+    $("student").textContent = "";
+  });
+
+  room.on(LivekitClient.RoomEvent.Disconnected, () => log("room disconnected"));
+
+  await room.connect(cfg.url, cfg.token);
+  log("connected as " + cfg.identity);
+
+  // 3. Publish the mic. LiveKit does capture, echo-cancel, encode, and transport.
+  await room.localParticipant.setMicrophoneEnabled(true);
+
+  recStartAt = performance.now();
+  recording = true;
+  $("rec").textContent = "■ Stop"; $("rec").classList.add("on");
+  $("status").textContent = "recording — speak, then pause";
+}
+
+async function stop() {
+  recording = false;
+  try { await room?.localParticipant.setMicrophoneEnabled(false); } catch {}
+  try { await room?.disconnect(); } catch {}
+  room = null;
+  $("rec").textContent = "● Start"; $("rec").classList.remove("on");
+  $("status").textContent = "stopped";
+}
+
+function addTurn(who, text) {
+  if (!text.trim()) return;
+  const seg = document.createElement("div");
+  seg.className = "seg";
+  const w = document.createElement("span"); w.className = "who"; w.textContent = who;
+  seg.appendChild(w);
+  seg.appendChild(document.createTextNode(text));
+  $("turns").prepend(seg);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,186 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Scribe v2 Realtime — latency test</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 18px;
+         background: #0f1117; color: #e6e6e6; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { font-size: 12px; opacity: .6; margin-bottom: 14px; }
+  button { font-size: 15px; padding: 9px 18px; border-radius: 8px; border: 0; cursor: pointer;
+           font-weight: 600; }
+  #rec { background: #2ec27e; color: #06210f; }
+  #rec.on { background: #e5484d; color: #fff; }
+  .row { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+  #status { font-size: 12px; opacity: .75; }
+  .card { background: #171a23; border: 1px solid #262a36; border-radius: 10px;
+          padding: 12px 14px; margin-bottom: 12px; }
+  .label { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; opacity: .5;
+           margin-bottom: 6px; }
+  #partial { min-height: 24px; font-size: 18px; color: #8ab4ff; font-style: italic; }
+  #committed .seg { font-size: 16px; padding: 5px 0; border-bottom: 1px solid #23262f;
+                    display: flex; justify-content: space-between; gap: 12px; }
+  #committed .seg .lat { font-size: 11px; opacity: .55; white-space: nowrap; }
+  .metrics { display: flex; gap: 22px; }
+  .metric b { font-size: 22px; display: block; }
+  .metric span { font-size: 11px; opacity: .55; }
+  #log { font-family: ui-monospace, monospace; font-size: 11px; opacity: .5; max-height: 120px;
+         overflow-y: auto; white-space: pre-wrap; }
+  #classroom { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .student { background: #12151d; border: 1px solid #262a36; border-radius: 8px; padding: 10px 12px; }
+  .student .sname { font-weight: 600; font-size: 14px; color: #8ab4ff; margin-bottom: 6px; }
+  .student .sreply { font-size: 14px; min-height: 20px; opacity: .95; }
+</style>
+</head>
+<body>
+  <h1>ElevenLabs Scribe v2 Realtime — streaming STT latency test</h1>
+  <div class="sub">Mic → 16kHz PCM16 → backend /ws → ElevenLabs. Partials stream live; segments commit on ~1s pause.</div>
+
+  <div class="row">
+    <button id="rec">● Start</button>
+    <span id="status">idle</span>
+  </div>
+
+  <div class="card metrics">
+    <div class="metric"><b id="m_first">—</b><span>time to first partial (ms)</span></div>
+    <div class="metric"><b id="m_commit">—</b><span>last pause → committed (ms)</span></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Partial (live)</div>
+    <div id="partial"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Committed transcripts</div>
+    <div id="committed"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Classroom — student replies</div>
+    <div id="classroom"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Log</div>
+    <div id="log"></div>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const log = (m) => { $("log").textContent += m + "\n"; $("log").scrollTop = 1e9; };
+
+let ws, ctx, stream, proc, recording = false;
+let recStartAt = 0, firstPartialSeen = false, lastAudioAt = 0;
+
+const studentCards = {};
+function showStudentReply(msg) {
+  let card = studentCards[msg.name];
+  if (!card) {
+    card = document.createElement("div");
+    card.className = "student";
+    card.innerHTML = `<div class="sname"></div><div class="sreply"></div>`;
+    card.querySelector(".sname").textContent = msg.name;
+    studentCards[msg.name] = card;
+    $("classroom").appendChild(card);
+  }
+  card.querySelector(".sreply").textContent = msg.text;
+}
+
+$("rec").onclick = () => (recording ? stop() : start());
+
+async function start() {
+  $("partial").textContent = "";
+  $("m_first").textContent = "—";
+  firstPartialSeen = false;
+
+  // Same-origin WS to the FastAPI app that served this page.
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+
+  ws.onopen = () => log("ws open");
+  ws.onclose = () => log("ws closed");
+  ws.onerror = () => log("ws error");
+  ws.onmessage = (ev) => handleServer(JSON.parse(ev.data));
+
+  // Force a 16kHz graph so the browser resamples the mic for us.
+  ctx = new AudioContext({ sampleRate: 16000 });
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+  });
+  const src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(2048, 1, 1);   // 2048 @16kHz ≈ 128ms per chunk
+  const mute = ctx.createGain(); mute.gain.value = 0;   // keep node alive, no speaker echo
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+
+  proc.onaudioprocess = (e) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const f32 = e.inputBuffer.getChannelData(0);
+    const i16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      const s = Math.max(-1, Math.min(1, f32[i]));
+      i16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    ws.send(i16.buffer);
+    lastAudioAt = performance.now();
+  };
+
+  recStartAt = performance.now();
+  recording = true;
+  $("rec").textContent = "■ Stop"; $("rec").classList.add("on");
+  $("status").textContent = "recording — speak, then pause";
+}
+
+function stop() {
+  recording = false;
+  try { ws && ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" })); } catch {}
+  try { proc && (proc.onaudioprocess = null); } catch {}
+  try { stream && stream.getTracks().forEach((t) => t.stop()); } catch {}
+  try { ctx && ctx.close(); } catch {}
+  setTimeout(() => { try { ws && ws.close(); } catch {} }, 1500);  // let final commit arrive
+  $("rec").textContent = "● Start"; $("rec").classList.remove("on");
+  $("status").textContent = "stopped";
+}
+
+function handleServer(msg) {
+  const t = msg.message_type;
+  if (t === "session_started") { log("session_started"); return; }
+
+  if (t === "student_reply") { showStudentReply(msg); return; }
+
+  if (t === "partial_transcript") {
+    $("partial").textContent = msg.text || "";
+    if (!firstPartialSeen && (msg.text || "").trim()) {
+      firstPartialSeen = true;
+      $("m_first").textContent = Math.round(performance.now() - recStartAt);
+    }
+    return;
+  }
+
+  if (t === "committed_transcript" || t === "committed_transcript_with_timestamps") {
+    const now = performance.now();
+    const lat = lastAudioAt ? Math.round(now - lastAudioAt) : 0;
+    $("m_commit").textContent = lat;
+    const seg = document.createElement("div");
+    seg.className = "seg";
+    seg.innerHTML = `<span></span><span class="lat">+${lat}ms</span>`;
+    seg.firstChild.textContent = msg.text || "";
+    $("committed").prepend(seg);
+    $("partial").textContent = "";
+    firstPartialSeen = false;
+    return;
+  }
+
+  if (t === "error" || t === "input_error" || (t || "").endsWith("_error")) {
+    log("ERROR: " + (msg.error || JSON.stringify(msg)));
+    $("status").textContent = "error — see log";
+    return;
+  }
+  log(t + ": " + JSON.stringify(msg).slice(0, 120));
+}
+</script>
+</body>
+</html>
