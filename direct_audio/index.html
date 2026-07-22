@@ -1,0 +1,233 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Direct Audio → Gemini — classroom simulator (no STT)</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 18px;
+         background: #0f1117; color: #e6e6e6; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { font-size: 12px; opacity: .6; margin-bottom: 14px; }
+  button { font-size: 15px; padding: 9px 18px; border-radius: 8px; border: 0; cursor: pointer;
+           font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  #rec { background: #2ec27e; color: #06210f; }
+  #rec.on { background: #e5484d; color: #fff; }
+  .row { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+  #status { font-size: 12px; opacity: .75; }
+  .card { background: #171a23; border: 1px solid #262a36; border-radius: 10px;
+          padding: 12px 14px; margin-bottom: 12px; }
+  .label { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; opacity: .5;
+           margin-bottom: 6px; }
+  .metrics { display: flex; gap: 22px; }
+  .metric b { font-size: 22px; display: block; }
+  .metric span { font-size: 11px; opacity: .55; }
+  #overall { font-size: 14px; line-height: 1.45; min-height: 20px; }
+  #classroom { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .student { background: #12151d; border: 1px solid #262a36; border-radius: 8px; padding: 10px 12px; }
+  .student .sname { font-weight: 600; font-size: 14px; color: #8ab4ff; margin-bottom: 6px;
+                    display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .student .sreply { font-size: 14px; min-height: 20px; opacity: .95; margin-bottom: 8px; }
+  .student .sthink { font-size: 11px; opacity: .5; font-style: italic; }
+  .badge { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+           letter-spacing: .04em; text-transform: uppercase; }
+  .badge.yes { background: #14351f; color: #2ec27e; }
+  .badge.no  { background: #351416; color: #e5484d; }
+  #raw { font-family: ui-monospace, monospace; font-size: 11px; opacity: .6; max-height: 200px;
+         overflow-y: auto; white-space: pre-wrap; }
+  #log { font-family: ui-monospace, monospace; font-size: 11px; opacity: .5; max-height: 100px;
+         overflow-y: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h1>Direct Audio → LLM — classroom simulator</h1>
+  <div class="sub">Mic → 16kHz PCM16 → WAV. On Stop the whole clip goes straight to
+    <code>gemini-3-flash-preview</code>. No STT — the model listens and simulates the class in one call.</div>
+
+  <div class="row">
+    <button id="rec">● Start</button>
+    <select id="provider" title="which model gets the audio">
+      <option value="gemini">Gemini — gemini-3-flash-preview</option>
+      <option value="openai">OpenAI — gpt-audio-mini</option>
+      <option value="openai_schema">OpenAI — gpt-audio-mini (SCHEMA PROBE)</option>
+    </select>
+    <span id="status">idle</span>
+  </div>
+
+  <div class="card metrics">
+    <div class="metric"><b id="m_dur">—</b><span>clip length (s)</span></div>
+    <div class="metric"><b id="m_latency">—</b><span>Stop → JSON (ms)</span></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Overall evaluation (bucket + reasoning)</div>
+    <div id="overall">—</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Classroom — student responses</div>
+    <div id="classroom"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Raw JSON</div>
+    <div id="raw">—</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Log</div>
+    <div id="log"></div>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const log = (m) => { $("log").textContent += m + "\n"; $("log").scrollTop = 1e9; };
+
+// Characters per direct_audio_prompt.yml — pre-render so the grid is stable before the reply.
+const CHARACTERS = ["Eli", "Priya", "Mateo", "Amina"];
+const SAMPLE_RATE = 16000;
+
+let ctx, stream, proc, recording = false;
+let pcmChunks = [], pcmLength = 0;
+
+const studentCards = {};
+function ensureCard(name) {
+  let card = studentCards[name];
+  if (!card) {
+    card = document.createElement("div");
+    card.className = "student";
+    card.innerHTML =
+      `<div class="sname"><span class="who"></span><span class="badge"></span></div>` +
+      `<div class="sreply"></div><div class="sthink"></div>`;
+    card.querySelector(".who").textContent = name;
+    studentCards[name] = card;
+    $("classroom").appendChild(card);
+  }
+  return card;
+}
+function renderStudent(s) {
+  const card = ensureCard(s.character);
+  card.querySelector(".sreply").textContent = s.response || "—";
+  card.querySelector(".sthink").textContent = s.llm_thinking_process || "";
+  const badge = card.querySelector(".badge");
+  badge.textContent = s.meeting_goals ? "meets goal" : "not yet";
+  badge.className = "badge " + (s.meeting_goals ? "yes" : "no");
+}
+function resetCards() {
+  CHARACTERS.forEach((name) => {
+    const card = ensureCard(name);
+    card.querySelector(".sreply").textContent = "…";
+    card.querySelector(".sthink").textContent = "";
+    card.querySelector(".badge").textContent = "";
+    card.querySelector(".badge").className = "badge";
+  });
+}
+CHARACTERS.forEach(ensureCard);
+
+$("rec").onclick = () => (recording ? stop() : start());
+
+async function start() {
+  pcmChunks = []; pcmLength = 0;
+  $("m_dur").textContent = "—"; $("m_latency").textContent = "—";
+
+  // Force a 16kHz graph so the browser resamples the mic for us (matches server WAV header).
+  ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+  });
+  const src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(2048, 1, 1);
+  const mute = ctx.createGain(); mute.gain.value = 0;   // keep node alive, no speaker echo
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+
+  proc.onaudioprocess = (e) => {
+    const f32 = e.inputBuffer.getChannelData(0);
+    const i16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      const s = Math.max(-1, Math.min(1, f32[i]));
+      i16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    pcmChunks.push(i16); pcmLength += i16.length;
+  };
+
+  recording = true;
+  $("rec").textContent = "■ Stop"; $("rec").classList.add("on");
+  $("status").textContent = "recording — speak your teacher turn, then Stop";
+}
+
+async function stop() {
+  recording = false;
+  try { proc && (proc.onaudioprocess = null); } catch {}
+  try { stream && stream.getTracks().forEach((t) => t.stop()); } catch {}
+  try { ctx && ctx.close(); } catch {}
+  $("rec").textContent = "● Start"; $("rec").classList.remove("on");
+
+  if (!pcmLength) { $("status").textContent = "no audio captured"; return; }
+  const wav = encodeWAV(pcmChunks, pcmLength, SAMPLE_RATE);
+  $("m_dur").textContent = (pcmLength / SAMPLE_RATE).toFixed(1);
+  await simulate(wav);
+}
+
+async function simulate(wavBlob) {
+  const provider = $("provider").value;
+  const endpoint = { openai: "/simulate_openai", openai_schema: "/simulate_openai_schema" }[provider] || "/simulate";
+  $("status").textContent = "sending audio to " + provider + "…";
+  resetCards();
+  $("overall").textContent = "…"; $("raw").textContent = "…";
+
+  const form = new FormData();
+  form.append("audio", wavBlob, "teacher_turn.wav");
+
+  const t0 = performance.now();
+  try {
+    const res = await fetch(endpoint, { method: "POST", body: form });
+    const latency = Math.round(performance.now() - t0);
+    $("m_latency").textContent = latency;
+    if (!res.ok) {
+      const err = await res.text();
+      $("status").textContent = "error — see log";
+      log("ERROR " + res.status + ": " + err.slice(0, 300));
+      $("overall").textContent = "—";
+      return;
+    }
+    const data = await res.json();
+    (data.responses || []).forEach(renderStudent);
+    $("overall").textContent = data.llm_thinking_process || "—";
+    $("raw").textContent = JSON.stringify(data, null, 2);
+    $("status").textContent = "done (" + latency + "ms)";
+  } catch (e) {
+    $("status").textContent = "network error — see log";
+    log("FETCH ERROR: " + e);
+  }
+}
+
+// Concatenate the captured Int16 chunks and wrap them in a 44-byte PCM16 WAV header.
+function encodeWAV(chunks, totalSamples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + totalSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + totalSamples * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);          // PCM header size
+  view.setUint16(20, 1, true);           // PCM format
+  view.setUint16(22, 1, true);           // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);  // byte rate (16-bit mono)
+  view.setUint16(32, 2, true);           // block align
+  view.setUint16(34, 16, true);          // bits per sample
+  writeStr(36, "data");
+  view.setUint32(40, totalSamples * 2, true);
+
+  let off = 44;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++, off += 2) view.setInt16(off, chunk[i], true);
+  }
+  return new Blob([view], { type: "audio/wav" });
+}
+</script>
+</body>
+</html>
